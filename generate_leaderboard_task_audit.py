@@ -1203,10 +1203,273 @@ def load_step3_renderer():
     return module
 
 
+def _generate_step3_tables_from_archives(benchmark, archive_root):
+    """Generate Step 3 tables by reading .tar.gz archives directly (no extraction)."""
+    out_dir = Path("/tmp") / f"{benchmark}_step3_tables"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    archives = sorted(archive_root.rglob("*.tar.gz"))
+    trials = []
+    for archive_path in archives:
+        rel = archive_path.relative_to(archive_root)
+        parts = rel.parts
+        if len(parts) < 4:
+            continue
+        task, model, agent = parts[0], parts[1], parts[2]
+        trial_id = archive_path.stem.replace(".tar", "")
+
+        try:
+            with tarfile.open(archive_path, "r:gz") as tf:
+                result_text = read_tar_member(tf, "result.json", 50000)
+                exc_text = read_tar_member(tf, "exception.txt")
+                verifier_text = read_tar_member(tf, "verifier/test-stdout.txt")
+                has_traj = any(
+                    any(m.name.endswith(s) for s in ["agent/trajectory.json", "agent/claude-code.txt", "agent/codex.txt", "agent/gemini-cli.txt"])
+                    for m in tf.getmembers()
+                )
+                has_verifier = any(m.name.endswith("verifier/test-stdout.txt") for m in tf.getmembers())
+        except Exception:
+            trials.append({
+                "task": task, "model": model, "agent": agent, "trial_id": trial_id,
+                "reward": None, "exception_type": "TarReadError", "category": "tar_error",
+                "patterns": [], "exc_text": "", "verifier_text": "",
+                "has_trajectory": False, "has_verifier_stdout": False,
+                "trajectory_path": "", "verifier_stdout_path": "",
+            })
+            continue
+
+        result = {}
+        if result_text:
+            try:
+                result = json.loads(result_text)
+            except Exception:
+                pass
+
+        verifier_result = result.get("verifier_result") or {}
+        rewards = verifier_result.get("rewards") or {}
+        reward = rewards.get("reward")
+        if reward is None and isinstance(verifier_result, dict):
+            reward = verifier_result.get("reward")
+        if reward is None:
+            reward = result.get("reward")
+        exception_type = ((result.get("exception_info") or {}).get("exception_type") or "OK")
+
+        low_exc = exc_text.lower()
+        low_all = (exc_text + verifier_text).lower()
+
+        real_rl = any(
+            token in low_all
+            for token in ["credit balance is too low", "resource_exhausted", "quota exceeded", "billing"]
+        )
+        if real_rl:
+            category = "real_rate_limit"
+        elif exception_type in ("AgentTimeoutError", "VerifierTimeoutError") or "timed out" in low_exc:
+            category = "timeout"
+        elif exception_type == "RewardFileNotFoundError" or "rewardfilenotfounderror" in low_exc:
+            category = "reward_file_missing"
+        elif exception_type not in ("OK", "", None):
+            category = f"other_exception:{exception_type}"
+        elif reward is not None and reward <= -0.99:
+            category = "floor_score"
+        elif reward is None:
+            category = "no_reward_ok"
+        else:
+            category = "valid_run"
+
+        patterns = [
+            p for p in [
+                "agenttimeouterror", "verifiertimeouterror", "rewardfilenotfounderror",
+                "nonzeroagentexitcodeerror", "contextlengthexceedederror", "outputlengthexceedederror",
+                "ratelimiterror", "daytonaerror", "filenotfounderror", "valueerror", "runtimeerror",
+                "importerror", "syntaxerror", "typeerror", "keyerror", "nameerror", "attributeerror",
+                "traceback",
+            ]
+            if p in low_all
+        ]
+
+        trials.append({
+            "task": task, "model": model, "agent": agent, "trial_id": trial_id,
+            "reward": reward, "exception_type": exception_type, "category": category,
+            "patterns": patterns, "exc_text": exc_text[:500], "verifier_text": verifier_text[:500],
+            "has_trajectory": has_traj, "has_verifier_stdout": has_verifier,
+            "trajectory_path": "", "verifier_stdout_path": "",
+        })
+
+    cells = defaultdict(list)
+    for trial in trials:
+        cells[(trial["task"], trial["model"], trial["agent"])].append(trial)
+
+    all_stds = []
+    for cell_trials in cells.values():
+        rw = [trial["reward"] for trial in cell_trials if trial["reward"] is not None]
+        if len(rw) >= 2:
+            all_stds.append(statistics.stdev(rw))
+    p75_std = sorted(all_stds)[int(len(all_stds) * 0.75)] if all_stds else 999
+
+    ok_rows = []
+    ec_rows = []
+    mf_rows = []
+    rerun_rows = []
+
+    reasoning_map = {}
+    reasoning_path = out_dir / "reasoning.tsv"
+    if reasoning_path.exists():
+        with reasoning_path.open(newline="") as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                reasoning_map[(row.get("task", ""), row.get("agent", ""), row.get("model", ""))] = {
+                    "reasoning": (row.get("reasoning") or "").strip(),
+                    "rerun_recommendation": (row.get("rerun_recommendation") or "").strip().lower(),
+                    "rerun_justification": (row.get("rerun_justification") or "").strip(),
+                }
+
+    def classify_rerun_archive(cell_trials, ok_runs, n_trials):
+        if ok_runs >= n_trials:
+            return None
+        exc_counts = Counter(trial["exception_type"] for trial in cell_trials)
+        categories = Counter(trial["category"] for trial in cell_trials)
+        combined_text = "\n".join(
+            (trial.get("exc_text") or "") + "\n" + (trial.get("verifier_text") or "") for trial in cell_trials
+        ).lower()
+        policy_terms = ["policy violation", "content policy", "safety policy", "refused", "refusal", "blocked by policy", "disallowed content"]
+        has_policy_signal = any(term in combined_text for term in policy_terms)
+
+        yes_count = (
+            categories.get("real_rate_limit", 0) + exc_counts.get("CancelledError", 0)
+            + exc_counts.get("DaytonaError", 0) + exc_counts.get("DaytonaNotFoundError", 0)
+            + exc_counts.get("DaytonaRateLimitError", 0) + exc_counts.get("RateLimitError", 0)
+        )
+        no_count = (
+            exc_counts.get("RewardFileNotFoundError", 0) + exc_counts.get("AgentTimeoutError", 0)
+            + exc_counts.get("VerifierTimeoutError", 0)
+        )
+        nonzero_count = exc_counts.get("NonZeroAgentExitCodeError", 0)
+
+        if yes_count > 0:
+            return ("yes", f"Infra or quota-like failures in {yes_count}/{n_trials} trial(s).")
+        if nonzero_count > 0 and not has_policy_signal and no_count == 0:
+            return ("yes", f"NonZeroAgentExitCodeError in {nonzero_count}/{n_trials} trial(s) without policy signals.")
+        if nonzero_count > 0 and not has_policy_signal:
+            return ("maybe", f"NonZeroAgentExitCodeError in {nonzero_count}/{n_trials} trial(s) mixed with other failures.")
+        if nonzero_count > 0 and has_policy_signal:
+            return ("no", "NonZeroAgentExitCodeError with policy/refusal signals.")
+        if no_count > 0:
+            dominant = [k for k in ["RewardFileNotFoundError", "AgentTimeoutError", "VerifierTimeoutError"] if exc_counts.get(k)]
+            return ("no", f"{', '.join(dominant)} drives this cell.")
+        return ("maybe", "Mixed failure pattern.")
+
+    for (task, model, agent), cell_trials in sorted(cells.items()):
+        rw = [trial["reward"] for trial in cell_trials if trial["reward"] is not None]
+        reward_mean = round(statistics.mean(rw), 6) if rw else ""
+        reward_std = round(statistics.stdev(rw), 6) if len(rw) >= 2 else ""
+        exc_counts = Counter(trial["exception_type"] for trial in cell_trials)
+        ok_rows.append({
+            "task": task, "agent": agent, "model": model,
+            "n_trials": len(cell_trials),
+            "ok_runs": sum(1 for trial in cell_trials if trial["exception_type"] == "OK"),
+            "exception_summary": " | ".join(f"{k}:{v}" for k, v in exc_counts.most_common()),
+            "reward_mean": reward_mean, "reward_std": reward_std,
+            "reward_std_large_flag": "yes" if (reward_std != "" and reward_std > p75_std) else "no",
+        })
+
+        by_cat = defaultdict(list)
+        for trial in cell_trials:
+            if trial["category"] != "valid_run":
+                by_cat[trial["category"]].append(trial)
+        for category, cat_trials in sorted(by_cat.items()):
+            pat_counts = Counter(p for trial in cat_trials for p in trial["patterns"])
+            ec_rows.append({
+                "task": task, "agent": agent, "model": model,
+                "n_trials": len(cell_trials), "error_category": category,
+                "matched_patterns": " | ".join(f"{p}:{n}" for p, n in pat_counts.most_common(8)),
+            })
+
+        mf_rows.append({
+            "task": task, "agent": agent, "model": model,
+            "reward_mean": reward_mean, "reward_std": reward_std,
+            "reward_std_large_flag": "yes" if (reward_std != "" and reward_std > p75_std) else "no",
+            "missing_agent_trajectory_json": sum(1 for trial in cell_trials if not trial["has_trajectory"]),
+            "missing_verifier_test_stdout_txt": sum(1 for trial in cell_trials if not trial["has_verifier_stdout"]),
+            "trajectory_json_path": "", "verifier_test_stdout_path": "", "trajectory_last_step": "",
+        })
+
+        rerun = classify_rerun_archive(
+            cell_trials,
+            ok_runs=sum(1 for trial in cell_trials if trial["exception_type"] == "OK"),
+            n_trials=len(cell_trials),
+        )
+        if rerun:
+            heuristic_recommendation, heuristic_reason = rerun
+            reasoning_row = reasoning_map.get((task, agent, model), {})
+            subagent_recommendation = reasoning_row.get("rerun_recommendation", "")
+            subagent_justification = reasoning_row.get("rerun_justification", "")
+            final_recommendation = subagent_recommendation or heuristic_recommendation
+            reason_parts = []
+            if subagent_justification:
+                reason_parts.append(f"Subagent: {subagent_justification}")
+            if heuristic_reason:
+                reason_parts.append(f"Heuristic: {heuristic_reason}")
+            rerun_rows.append({
+                "task": task, "agent": agent, "model": model,
+                "heuristic_rerun_recommendation": heuristic_recommendation,
+                "heuristic_rerun_reason": heuristic_reason.strip(),
+                "subagent_rerun_recommendation": subagent_recommendation,
+                "subagent_rerun_justification": subagent_justification,
+                "rerun_recommendation": final_recommendation,
+                "rerun_reason": " ".join(part for part in reason_parts if part).strip(),
+            })
+
+    with (out_dir / "ok_runs.tsv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(ok_rows[0].keys()), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(ok_rows)
+
+    if ec_rows:
+        with (out_dir / "error_categories.tsv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(ec_rows[0].keys()), delimiter="\t")
+            writer.writeheader()
+            writer.writerows(ec_rows)
+    else:
+        (out_dir / "error_categories.tsv").write_text("task\tagent\tmodel\tn_trials\terror_category\tmatched_patterns\n")
+
+    with (out_dir / "error_types.tsv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["error_name"], delimiter="\t")
+        writer.writeheader()
+        writer.writerows({"error_name": trial["exception_type"]} for trial in trials)
+
+    with (out_dir / "missing_extracted_files.tsv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(mf_rows[0].keys()), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(mf_rows)
+
+    rerun_json = {
+        "cells_reviewed": len(rerun_rows),
+        "rerun_yes": sum(1 for r in rerun_rows if r["rerun_recommendation"] == "yes"),
+        "rerun_maybe": sum(1 for r in rerun_rows if r["rerun_recommendation"] == "maybe"),
+        "rerun_no": sum(1 for r in rerun_rows if r["rerun_recommendation"] == "no"),
+        "subagent_rows": sum(1 for r in rerun_rows if r["subagent_rerun_recommendation"]),
+        "subagent_overrides": sum(1 for r in rerun_rows if r["subagent_rerun_recommendation"] and r["subagent_rerun_recommendation"] != r["heuristic_rerun_recommendation"]),
+    }
+    rerun_json["summary"] = f"Reviewed {rerun_json['cells_reviewed']} orange cells: {rerun_json['rerun_yes']} yes, {rerun_json['rerun_maybe']} maybe, {rerun_json['rerun_no']} no."
+
+    with (out_dir / "rerun_summary.tsv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=[
+            "task", "agent", "model", "heuristic_rerun_recommendation", "heuristic_rerun_reason",
+            "subagent_rerun_recommendation", "subagent_rerun_justification", "rerun_recommendation", "rerun_reason",
+        ], delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rerun_rows)
+
+    (out_dir / "rerun_summary.json").write_text(json.dumps(rerun_json, indent=2))
+    return out_dir
+
+
 def generate_step3_tables(benchmark):
     bench_root = Path("/tmp") / benchmark
+    archive_root = TRIAL_ARCHIVE_ROOT / benchmark
+    if not bench_root.is_dir() and archive_root.is_dir():
+        return _generate_step3_tables_from_archives(benchmark, archive_root)
     if not bench_root.is_dir():
-        raise FileNotFoundError(f"Extracted trial root not found: {bench_root}")
+        raise FileNotFoundError(f"Neither extracted root {bench_root} nor archive root {archive_root} found")
 
     out_dir = Path("/tmp") / f"{benchmark}_step3_tables"
     out_dir.mkdir(parents=True, exist_ok=True)
