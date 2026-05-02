@@ -3,9 +3,12 @@ import argparse
 import csv
 import json
 import re
+import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
+
+csv.field_size_limit(sys.maxsize)
 
 HARBOR_ADAPTERS = Path("/tmp/harbor/adapters")
 MIX_JOBS = Path("/tmp/harbor-mix/benchmark_info_jobs")
